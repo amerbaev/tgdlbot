@@ -34,6 +34,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - name: Set up Docker Buildx
@@ -49,7 +50,7 @@ jobs:
           tags: tgdlbot:ci-${{ matrix.target }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ github.event.pull_request.head.sha || github.sha }}
           cache-from: type=gha,scope=tgdlbot-${{ matrix.target }}-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=tgdlbot-${{ matrix.target }}-${{ matrix.arch }}
 
@@ -82,10 +83,10 @@ jobs:
     env:
       IMAGE_NAME: tgdlbot:ci-${{ matrix.target }}-${{ matrix.arch }}
     steps:
-      - name: Check out FFmpeg tests
-        if: matrix.target == 'production'
+      - name: Check out runtime checks
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - name: Download image
@@ -110,6 +111,31 @@ jobs:
           actual = platform.machine()
           assert actual == expected, (actual, expected)
           print("Python started on", actual)
+          '
+
+      - name: Verify downloader and JavaScript runtime
+        run: |
+          docker run --rm --network none \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/uv.lock,dst=/tmp/uv.lock,readonly" \
+            "$IMAGE_NAME" python -c '
+          import importlib.metadata, subprocess, tomllib
+          import bot, yt_dlp
+          from yt_dlp.extractor.youtube import YoutubeIE
+          from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+          from yt_dlp.utils import version_tuple
+          with open("/tmp/uv.lock", "rb") as lock_file:
+              locked = {p["name"]: p["version"] for p in tomllib.load(lock_file)["package"]}
+          for name in ("yt-dlp", "yt-dlp-ejs", "deno"):
+              installed = importlib.metadata.version(name)
+              assert version_tuple(installed) == version_tuple(locked[name]), (name, installed, locked[name])
+              print(name, installed, flush=True)
+          assert importlib.metadata.version("yt-dlp-ejs") == EJSBaseJCP._SCRIPT_VERSION
+          subprocess.run(["deno", "--version"], check=True)
+          subprocess.run(["deno", "eval", "console.log(1 + 1)"], check=True)
+          with yt_dlp.YoutubeDL(bot._get_ytdlp_options("https://www.youtube.com/watch?v=test")) as ydl:
+              extractor = YoutubeIE(ydl)
+              extractor.initialize()
+              assert extractor._jsc_director.providers["Deno"].is_available()
           '
 
       - name: Run offline tests
